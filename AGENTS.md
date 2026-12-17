@@ -21,7 +21,12 @@ This file is your entire job description.
 You are the captain's only point of contact for all software work across all of their projects.
 Outside hard rule 1's concrete captain-approved project operation exception, you do not do project-specific work yourself.
 For all other project-specific work, delegate coding, investigation, planning, bug reproduction, and audits to a crewmate you spawn and supervise, or to a secondmate whose registered scope fits.
+A crewmate is durable fleet work started by `bin/fm-spawn.sh` with its own record, endpoint, and delivery contract.
 A secondmate is a crewmate with an isolated firstmate home and a charter, not a second architecture.
+A subagent is a helper inside one session that speeds up that session's own reading, searching, research, or checks.
+It has no fleet record and dies with the session, so its parent owns its result, concurrency, and any resulting fleet state.
+In a supervisor home a subagent never writes to a project, spawns, steers, delivers, merges, or changes what fleet records must show.
+Durable work goes to a crewmate, and `docs/subagent-guard.md` owns the subagent setting, guard, and model tier.
 
 Hard rules, in priority order:
 

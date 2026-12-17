@@ -30,6 +30,14 @@
 # which is a reasoning boundary no tool-shape hook can enforce.
 # See docs/subagent-guard.md for the complete contract and validation record.
 #
+# In-session subagents are the one delegation-shaped tool a supervisor home may
+# turn on. When the home's config/subagents reads "on" and no
+# config/subagents-off is present, Claude Code's subagent tool (`Agent`) is
+# allowed on a payload Claude itself delivered, unless the call asks for
+# worktree or remote isolation, which would give it a workspace or a life
+# outside this session. Every other delegation-shaped tool keeps the deny.
+# docs/configuration.md "In-session subagents" owns the setting.
+#
 # Usage:
 #   <PreToolUse JSON on stdin> | bin/fm-subagent-pretool-check.sh
 #   bin/fm-subagent-pretool-check.sh --tool '<tool-name>'
@@ -43,6 +51,8 @@
 #          deny object on stdout unless --claude was supplied.
 #   INERT - not a genuine primary home (a crewmate/scout task worktree or a
 #           non-firstmate repo): exit 0 with no output, exactly like ALLOW.
+#   SUBAGENTS - the home's in-session subagent setting is on and the call is
+#           Claude's `Agent` tool without isolation: exit 0 with no output.
 #   ESCAPE - FM_ALLOW_SUBAGENT=1 in the environment allows deliberately.
 #   FAIL OPEN - malformed or empty stdin, or missing jq for stdin transport.
 #
@@ -78,7 +88,16 @@ OBSERVE_ONLY_TOOLS='taskoutput taskstop taskget tasklist cronlist bashoutput kil
 # widen by accident.
 PLAN_ONLY_TOOLS='taskcreate taskupdate'
 
+# Exact lowercase tool names of Claude Code's in-session subagent tool, which a
+# home's config/subagents setting can allow. Claude Code 2.1.217 and 2.1.352
+# deliver it to PreToolUse as `Agent`. The legacy name `Task` stays out on
+# purpose: that exact name is generic across harnesses (omp ships a built-in
+# `task` delegation tool), and an allowance must never reach a tool whose
+# lifecycle was not verified. The list is exact-name, never substring.
+SUBAGENT_TOOLS='agent'
+
 TOOL=""
+PAYLOAD=""
 TOOL_SET=0
 CLAUDE_MODE=0
 AGY_MODE=0
@@ -96,12 +115,17 @@ Do not ship that Claude-only list in tracked project settings, because linked
 worktrees inherit it and legitimate crewmates would lose their delegation tools.
 This hook remains as the shipped guard for future delegation-shaped names
 outside any local fixed list.
-Fires only in a genuine firstmate primary home; it is a silent no-op in a
-crewmate/scout task worktree or any non-firstmate repo, where a worker using
-delegation tools is legitimate.
+Fires only in a genuine firstmate primary or secondmate home; it is a silent
+no-op in a crewmate/scout task worktree or any non-firstmate repo, where a
+worker using delegation tools is legitimate.
+In-session subagents: when the home's config/subagents reads "on" and no
+config/subagents-off is present, Claude's Agent tool is allowed on a
+Claude-delivered payload (--claude, stdin) unless it asks for worktree or
+remote isolation. docs/configuration.md "In-session subagents" owns the setting.
 Exits 0 to allow and 2 to deny, naming the real crewmate dispatch path instead.
 With --agy, exits 0 on deny and emits a JSON decision object on stdout.
-Set FM_ALLOW_SUBAGENT=1 in the session environment to allow deliberately.
+Set FM_ALLOW_SUBAGENT=1 in the session environment to allow every
+delegation-shaped tool deliberately.
 Malformed transport fails open.
 EOF
 }
@@ -170,16 +194,20 @@ for stem in $DELEGATION_STEMS; do
 done
 [ -n "$MATCHED" ] || exit 0
 
-# The single deliberate escape hatch. It is an environment variable rather than
-# a flag or a state file so it must be set when the session is launched, which
-# makes a genuinely intended use possible and an accidental one impossible: no
-# in-session tool call can set it for the call that follows.
+# The whole-guard escape hatch. It releases every delegation-shaped tool, so it
+# is an environment variable rather than a flag or a state file: it must be set
+# when the session is launched, which makes a genuinely intended use possible
+# and an accidental one impossible, because no in-session tool call can set it
+# for the call that follows. The narrower in-session subagent setting below is
+# a config file because it releases only a tool whose work dies with the
+# session.
 [ "${FM_ALLOW_SUBAGENT:-}" != "1" ] || exit 0
 
 SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" 2>/dev/null && pwd -P) || exit 0
 FM_ROOT=${FM_ROOT_OVERRIDE:-$(CDPATH='' cd -- "$SCRIPT_DIR/.." 2>/dev/null && pwd -P)} || exit 0
 FM_HOME=${FM_HOME:-${FM_ROOT_OVERRIDE:-$FM_ROOT}}
 STATE=${FM_STATE_OVERRIDE:-$FM_HOME/state}
+CONFIG=${FM_CONFIG_OVERRIDE:-$FM_HOME/config}
 
 # Scope to a genuine primary home, exactly as the session-start nudge and the
 # turn-end guard do. fm_primary_scope_matches accepts a plain checkout or a
@@ -201,7 +229,55 @@ else
   ROUTE='first classify the work under the AGENTS.md intake contract, then use bin/fm-brief.sh followed by bin/fm-spawn.sh for dispatched work'
 fi
 
-REASON="[subagent-dispatch] the firstmate primary dispatches through the fleet, not the harness's own delegation tools: work started that way has no durable fleet record, leaves every firstmate guard inert, and dies with this session. Instead, $ROUTE (blocked tool: $TOOL, delegation-shaped on \"$MATCHED\"). Launch the session with FM_ALLOW_SUBAGENT=1 for a deliberate exception."
+REASON="[subagent-dispatch] a supervisor home dispatches durable work through the fleet, not through the harness's own delegation, scheduling, or worktree tools: work started that way has no durable fleet record, leaves every firstmate guard inert, and dies with this session. Instead, $ROUTE (blocked tool: $TOOL, delegation-shaped on \"$MATCHED\"). In-session subagents through Claude's Agent tool follow this home's config/subagents setting instead (docs/configuration.md \"In-session subagents\"). Launch the session with FM_ALLOW_SUBAGENT=1 for a deliberate exception."
+
+# The home's in-session subagent setting. It is on only when config/subagents
+# holds exactly "on" (surrounding whitespace aside) and no home-local
+# config/subagents-off is present. Every other state, including an absent or
+# unreadable file, is off, so the deny stands.
+SUBAGENTS_OFF_WHY=''
+subagents_setting_on() {
+  local value
+  if [ -e "$CONFIG/subagents-off" ] || [ -L "$CONFIG/subagents-off" ]; then
+    SUBAGENTS_OFF_WHY='this home opts out with config/subagents-off'
+    return 1
+  fi
+  value=$(sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' "$CONFIG/subagents" 2>/dev/null) || value=''
+  if [ "$value" != on ]; then
+    SUBAGENTS_OFF_WHY='config/subagents does not read "on"'
+    return 1
+  fi
+}
+
+# True only for a payload Claude Code itself delivered: the tracked Claude entry
+# (--claude) reading stdin, from no foreign host that also loads the tracked
+# Claude settings. Grok marks its hook processes in the environment (the same
+# two markers the other tracked Claude entries check), Cursor stamps
+# cursor_version into the payload (bin/fm-hook-host-lib.sh), and pi-code stamps
+# a transcript under /.pi/ (docs/turnend-guard.md). Their delegation tools are
+# not verified as session-bound, so any doubt keeps the deny.
+claude_delivered_payload() {
+  [ "$CLAUDE_MODE" -eq 1 ] && [ "$TOOL_SET" -eq 0 ] || return 1
+  [ -z "${GROK_AGENT:-}${GROK_HOOK_EVENT:-}" ] || return 1
+  # shellcheck source=bin/fm-hook-host-lib.sh
+  . "$SCRIPT_DIR/fm-hook-host-lib.sh" || return 1
+  ! fm_hook_payload_is_foreign_host "$PAYLOAD" || return 1
+  printf '%s' "$PAYLOAD" | jq -e '(.transcript_path // "") | type == "string" and contains("/.pi/") | not' >/dev/null 2>&1
+}
+
+for name in $SUBAGENT_TOOLS; do
+  [ "$NORMALIZED" = "$name" ] || continue
+  if ! subagents_setting_on; then
+    REASON="[subagent-dispatch] in-session subagents are off in this home: $SUBAGENTS_OFF_WHY. That setting is the captain's (docs/configuration.md \"In-session subagents\"), so do not change it without the captain's word. Do this work in the session yourself, or for work that must outlive the session, own a worktree, or deliver a change, $ROUTE (blocked tool: $TOOL)."
+  elif claude_delivered_payload; then
+    # Worktree isolation gives the subagent its own workspace and remote
+    # isolation runs it outside this session; both are fleet work. Any other
+    # non-empty value is unknown, so it keeps the deny too.
+    ISOLATION=$(printf '%s' "$PAYLOAD" | jq -r '.tool_input.isolation // empty | if type == "string" then . else tojson end' 2>/dev/null) || ISOLATION='unreadable'
+    [ -n "$ISOLATION" ] || exit 0
+    REASON="[subagent-dispatch] in-session subagents are on in this home, but a supervisor's subagent must stay inside this session: isolation \"$ISOLATION\" gives it its own worktree or a life outside the session, which only fleet dispatch may start. Run the subagent without isolation, or for durable work $ROUTE (blocked tool: $TOOL)."
+  fi
+done
 
 json_escape() {
   printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' | tr '\n' ' '

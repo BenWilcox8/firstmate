@@ -13,6 +13,7 @@ Start with the directory layout, then use the setting reference for the behavior
 | Backlog, preferences, and memory | [Backlog backend](#backlog-backend-taskstoml--configbacklog-backend), [captain preferences](#captain-preferences-datacaptainmd--datacaptain-sharedmd), [external memory tiers](#external-memory-tiers-memory-layering-section), [record export](#record-export-configrecord-export-root), [startup memory budget](#startup-memory-budget-configstartup-memory-budget), and [stow guard](#stow-guard-configstow-guard) |
 | Supervision and presentation | [Pi supervision branch](#pi-supervision-branch), [supervision host](#supervision-host-configsupervision-host), [Codex native Stop park](#codex-native-stop-park-configcodex-stop-park), [warm-cache compaction](#warm-cache-compaction-configwarm-compact), and [Calm preference](#calm-preference-configcalm) |
 | Persistent secondmates | [Secondmate routes](#secondmate-routes-datasecondmatesmd) |
+| Helper subagents inside a primary or secondmate session | [In-session subagents](#in-session-subagents-configsubagents) |
 | Review bots on owned GitHub pull requests | [Contribution review bots](#contribution-review-bots-configcontribution-review-bots) |
 | Stopping idle workers while a PR awaits review, and cleanup on merge | [Park on review](#park-on-review) |
 | Per-run overrides and tuning | [Environment variables](#environment-variables) |
@@ -474,6 +475,47 @@ A compacted primary still picks up pending wakes and decisions from disk, becaus
 
 This feature does not set `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` or any other autocompact setting.
 `bin/fm-warm-compact-lib.sh` owns the guards, with coverage in [`tests/fm-warm-compact.test.sh`](../tests/fm-warm-compact.test.sh) and the opt-in live guard [`tests/fm-warm-compact-herdr-live-e2e.test.sh`](../tests/fm-warm-compact-herdr-live-e2e.test.sh).
+
+## In-session subagents (config/subagents)
+
+Two optional local, gitignored files control whether a supervisor session can use Claude Code's in-session subagent tool (`Agent`).
+A supervisor session is the primary or a secondmate.
+A subagent is a helper inside one session, not a crewmate, and [`subagent-guard.md`](subagent-guard.md#in-session-subagents) owns what it can and cannot do.
+
+| File state in the home's `config/` | Result |
+| --- | --- |
+| `subagents` holds `on` and `subagents-off` is absent | Subagents on. |
+| `subagents-off` is present, whatever it holds | Subagents off in this home. |
+| `subagents` is absent, empty, or holds any other value | Subagents off. This is the default. |
+
+Leading and trailing whitespace around `on` is ignored, so `printf 'on\n'` is the usual form.
+When subagents are off, `bin/fm-subagent-pretool-check.sh` denies the `Agent` tool as it always did.
+When subagents are on, it allows `Agent` unless the call asks for worktree or remote isolation.
+Every other delegation-shaped tool, such as `Workflow`, `SendMessage`, or the schedule tools, keeps its deny.
+
+### Turn subagents on or off
+
+- To turn subagents on for the whole fleet, write `on` to `config/subagents` in the primary home.
+- To turn them off for the whole fleet, remove that file from the primary home.
+- To turn them off for one home only, create `config/subagents-off` in that home.
+- To undo that home opt-out, remove `config/subagents-off`.
+
+A home that turns subagents on must not deny `Agent` or `Task` in its untracked Claude `permissions.deny` list.
+Each of those names removes the subagent tool from the session, and no setting can bring it back.
+
+### When a change applies and inheritance
+
+The guard reads both files at every tool call, so a change applies at the next tool call with no restart.
+The primary needs no special launch form: start it the ordinary way from the home root, for example `claude` there.
+
+`config/subagents` is inherited into secondmate homes under the primary-authoritative contract in [`secondmate-provisioning`](../.agents/skills/secondmate-provisioning/SKILL.md).
+At every secondmate launch, `bin/fm-spawn.sh` copies it into the mate's home before the agent starts, so a relaunch or a respawn keeps it.
+When the primary has no `config/subagents`, convergence removes the copy from its secondmates.
+If secondmates are already running, run `bin/fm-config-push.sh` to move a change into them at once.
+Otherwise the next primary session start moves it.
+
+`config/subagents-off` is not inherited, so each home keeps its own opt-out through every convergence.
+`FM_ALLOW_SUBAGENT=1` at session launch is a separate escape hatch that releases every delegation-shaped tool, and [`subagent-guard.md`](subagent-guard.md#escape-hatch) owns it.
 
 ## Backlog backend (.tasks.toml / config/backlog-backend)
 
