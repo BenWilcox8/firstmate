@@ -2452,6 +2452,51 @@ test_claude_secondmate_launch_carries_the_attribution_policy() {
   pass "a claude secondmate launch carries the attribution-off policy too"
 }
 
+# The in-session subagent setting is a primary-authoritative inherited item:
+# a secondmate launch copies config/subagents into the mate's home before the
+# agent starts, so the delegation guard there reads the fleet's setting on the
+# first tool call, and every later launch of the same mate copies it again. A
+# home-local config/subagents-off is not inherited and survives each launch.
+test_subagents_setting_reaches_secondmate_home_at_launch() {
+  local rec id sm out status rc payload
+  id=profile-secondmate-subagents-z28
+  rec=$(make_spawn_case profile-secondmate-subagents claude "$id")
+  read_case_record "$rec"
+  sm="$CASE_DIR/secondmate-home"
+  make_seeded_secondmate_home "$sm" "$id"
+  printf 'on\n' > "$HOME_DIR/config/subagents"
+  payload='{"hook_event_name":"PreToolUse","tool_name":"Agent","tool_input":{"description":"probe","prompt":"read","model":"sonnet"},"transcript_path":"/home/fixture/.claude/projects/p/s.jsonl"}'
+
+  out=$(run_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" "$id" "$sm" --secondmate)
+  status=$?
+  expect_code 0 "$status" "secondmate spawn with config/subagents should succeed"$'\n'"$out"
+  [ "$(cat "$sm/config/subagents" 2>/dev/null)" = on ] \
+    || fail "secondmate launch did not carry config/subagents into the mate's home"
+  rc=0
+  printf '%s' "$payload" | env -u GROK_AGENT -u GROK_HOOK_EVENT \
+    FM_ROOT_OVERRIDE="$sm" FM_HOME="$sm" FM_STATE_OVERRIDE="$sm/state" \
+    "$ROOT/bin/fm-subagent-pretool-check.sh" --claude >/dev/null 2>&1 || rc=$?
+  [ "$rc" -eq 0 ] || fail "the launched secondmate home must allow the subagent tool, got exit $rc"
+
+  : > "$sm/config/subagents-off"
+  rm -f "$sm/config/subagents"
+  # The mate's endpoint is gone, as after a crash, so the next launch is a
+  # respawn into the same home rather than a refusal over a live endpoint.
+  : > "$FAKEBIN_DIR/.spawn-window"
+  out=$(run_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" "$id" "$sm" --secondmate)
+  status=$?
+  expect_code 0 "$status" "secondmate relaunch should succeed"$'\n'"$out"
+  [ "$(cat "$sm/config/subagents" 2>/dev/null)" = on ] \
+    || fail "a later launch of the same mate did not restore config/subagents"
+  [ -e "$sm/config/subagents-off" ] || fail "the launch removed the mate's own config/subagents-off"
+  rc=0
+  printf '%s' "$payload" | env -u GROK_AGENT -u GROK_HOOK_EVENT \
+    FM_ROOT_OVERRIDE="$sm" FM_HOME="$sm" FM_STATE_OVERRIDE="$sm/state" \
+    "$ROOT/bin/fm-subagent-pretool-check.sh" --claude >/dev/null 2>&1 || rc=$?
+  [ "$rc" -eq 2 ] || fail "the mate's own opt-out must keep the deny after a launch, got exit $rc"
+  pass "a secondmate launch carries the fleet's subagent setting and keeps the mate's own opt-out"
+}
+
 test_active_dispatch_profile_does_not_block_secondmate_launch() {
   local rec id sm out status
   id=profile-secondmate-z16
@@ -3338,6 +3383,7 @@ test_claude_crewmate_launch_carries_the_attribution_policy
 test_keep_ai_trailers_omits_attribution_settings_and_strip_hooks
 test_keep_ai_trailers_reaches_secondmate_crew_launches
 test_claude_secondmate_launch_carries_the_attribution_policy
+test_subagents_setting_reaches_secondmate_home_at_launch
 test_active_dispatch_profile_does_not_block_secondmate_launch
 test_claude_account_pin_launches_through_cswap
 test_claude_account_pin_accepts_slot_number_and_email

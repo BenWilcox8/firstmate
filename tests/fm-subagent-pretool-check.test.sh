@@ -276,6 +276,228 @@ test_missing_jq_stdin_transport_fails_open() {
   pass "missing jq for stdin transport fails open rather than denying every tool call"
 }
 
+# ---------------------------------------------------------------------------
+# In-session subagent setting (config/subagents, config/subagents-off).
+# ---------------------------------------------------------------------------
+
+# A PreToolUse payload shaped as Claude Code 2.1.352 delivers it for the
+# parent's own Agent call: tool_input carries description, prompt, model, and
+# optionally run_in_background, and the transcript lives under .claude/.
+CLAUDE_AGENT_PAYLOAD='{"hook_event_name":"PreToolUse","session_id":"s1","tool_name":"Agent","tool_input":{"description":"probe","prompt":"read the docs","model":"sonnet","run_in_background":true},"transcript_path":"/home/fixture/.claude/projects/p/s1.jsonl","cwd":"/home/fixture"}'
+
+subagents_set() {  # <home> <value>
+  mkdir -p "$1/config"
+  printf '%s' "$2" > "$1/config/subagents"
+}
+
+subagents_clear() {  # <home>
+  rm -rf "$1/config"
+}
+
+agent_payload_with() {  # <jq filter>
+  printf '%s' "$CLAUDE_AGENT_PAYLOAD" | jq -c "$1"
+}
+
+# Runs the guard on a stdin payload in <home>. Grok's hook markers are cleared
+# so a developer shell cannot change the verdict; a case sets them explicitly.
+run_payload_in() {  # <home> <flags> <payload> [env assignments...]
+  local home=$1 flags=$2 payload=$3 rc=0
+  shift 3
+  : > "$OUT"
+  : > "$ERR"
+  # shellcheck disable=SC2086 # flags is a deliberate word list
+  printf '%s' "$payload" \
+    | env -u GROK_AGENT -u GROK_HOOK_EVENT FM_ROOT_OVERRIDE="$home" FM_HOME="$home" \
+      FM_STATE_OVERRIDE="$home/state" "$@" "$CHECK" $flags > "$OUT" 2> "$ERR" || rc=$?
+  return "$rc"
+}
+
+expect_payload_allow() {  # <label> <home> <flags> <payload> [env...]
+  local label=$1 rc=0
+  shift
+  run_payload_in "$@" || rc=$?
+  [ "$rc" -eq 0 ] || fail "$label must allow, got exit $rc: $(cat "$ERR")"
+  [ ! -s "$OUT" ] || fail "$label allow wrote stdout: $(cat "$OUT")"
+  [ ! -s "$ERR" ] || fail "$label allow wrote stderr: $(cat "$ERR")"
+}
+
+expect_payload_deny() {  # <label> <expected message text> <home> <payload> [env...]
+  local label=$1 expected=$2 home=$3 payload=$4 rc=0 message
+  shift 4
+  run_payload_in "$home" --claude "$payload" "$@" || rc=$?
+  [ "$rc" -eq 2 ] || fail "$label must deny with exit 2, got $rc"
+  [ ! -s "$OUT" ] || fail "$label Claude deny wrote stdout: $(cat "$OUT")"
+  message=$(jq -r '.systemMessage' "$ERR" 2>/dev/null) || fail "$label deny is not Claude JSON: $(cat "$ERR")"
+  case "$message" in
+    "[subagent-dispatch]"*) ;;
+    *) fail "$label deny lost its code: $message" ;;
+  esac
+  case "$message" in
+    *"$expected"*) ;;
+    *) fail "$label deny must say '$expected': $message" ;;
+  esac
+}
+
+test_subagents_off_by_default_denies_agent_and_names_the_setting() {
+  local message
+  subagents_clear "$PRIMARY"
+  expect_payload_deny "absent setting" 'in-session subagents are off in this home: config/subagents does not read "on"' \
+    "$PRIMARY" "$CLAUDE_AGENT_PAYLOAD"
+  message=$(jq -r '.systemMessage' "$ERR")
+  case "$message" in
+    *'docs/configuration.md "In-session subagents"'*'without the captain'"'"'s word'*'(blocked tool: Agent)'*) ;;
+    *) fail "the off deny must point at the setting's owner, keep it the captain's, and name the tool: $message" ;;
+  esac
+  case "$message" in
+    *"$BRIEF_ONLY_ROUTE"*) ;;
+    *) fail "the off deny must still name the fleet dispatch path for durable work: $message" ;;
+  esac
+  pass "with no setting the subagent tool stays denied, and the deny names the setting and the fleet path"
+}
+
+test_subagents_on_allows_claude_agent_calls() {
+  local payload
+  subagents_set "$PRIMARY" $'on\n'
+  expect_payload_allow "setting on" "$PRIMARY" --claude "$CLAUDE_AGENT_PAYLOAD"
+  subagents_set "$PRIMARY" $'  on \n\n'
+  expect_payload_allow "setting on with surrounding whitespace" "$PRIMARY" --claude "$CLAUDE_AGENT_PAYLOAD"
+  for payload in \
+    "$(agent_payload_with 'del(.tool_input.run_in_background)')" \
+    "$(agent_payload_with '.tool_input.isolation = null')" \
+    "$(agent_payload_with '.tool_input.subagent_type = "fork"')" \
+    "$(agent_payload_with '.agent_id = "a1" | .agent_type = "general-purpose"')"; do
+    expect_payload_allow "setting on, payload $payload" "$PRIMARY" --claude "$payload"
+  done
+  subagents_clear "$PRIMARY"
+  pass "with config/subagents on, Claude's Agent tool runs in a supervisor home"
+}
+
+test_subagents_setting_is_off_for_every_other_value() {
+  local value
+  for value in '' $'off\n' $'ON\n' $'yes\n' $'1\n' $'true\n' $'on off\n' $'on\noff\n'; do
+    subagents_set "$PRIMARY" "$value"
+    expect_payload_deny "setting value '$value'" 'config/subagents does not read "on"' \
+      "$PRIMARY" "$CLAUDE_AGENT_PAYLOAD"
+  done
+  subagents_clear "$PRIMARY"
+  mkdir -p "$PRIMARY/config/subagents"
+  expect_payload_deny "setting path is a directory" 'config/subagents does not read "on"' \
+    "$PRIMARY" "$CLAUDE_AGENT_PAYLOAD"
+  subagents_clear "$PRIMARY"
+  pass "only an exact on turns the setting on; every other value keeps the deny"
+}
+
+test_home_opt_out_wins_over_the_setting() {
+  subagents_set "$PRIMARY" $'on\n'
+  : > "$PRIMARY/config/subagents-off"
+  expect_payload_deny "home opt-out" 'this home opts out with config/subagents-off' \
+    "$PRIMARY" "$CLAUDE_AGENT_PAYLOAD"
+  rm -f "$PRIMARY/config/subagents-off"
+  ln -s "$PRIMARY/config/no-such-target" "$PRIMARY/config/subagents-off"
+  expect_payload_deny "dangling opt-out link" 'this home opts out with config/subagents-off' \
+    "$PRIMARY" "$CLAUDE_AGENT_PAYLOAD"
+  rm -f "$PRIMARY/config/subagents-off"
+  expect_payload_allow "opt-out removed" "$PRIMARY" --claude "$CLAUDE_AGENT_PAYLOAD"
+  subagents_clear "$PRIMARY"
+  pass "a home's config/subagents-off turns the feature off whatever config/subagents says"
+}
+
+test_subagents_on_still_denies_isolation() {
+  local filter
+  subagents_set "$PRIMARY" $'on\n'
+  for filter in '.tool_input.isolation = "worktree"' '.tool_input.isolation = "remote"' \
+                '.tool_input.isolation = "sandbox"' '.tool_input.isolation = true' \
+                '.tool_input.isolation = {"kind":"worktree"}'; do
+    expect_payload_deny "isolation ($filter)" 'a supervisor'"'"'s subagent must stay inside this session' \
+      "$PRIMARY" "$(agent_payload_with "$filter")"
+  done
+  subagents_clear "$PRIMARY"
+  pass "worktree, remote, and unknown isolation stay denied while the setting is on"
+}
+
+test_subagents_on_keeps_every_other_delegation_tool_denied() {
+  local tool payload
+  subagents_set "$PRIMARY" $'on\n'
+  for tool in Task Workflow RemoteTrigger Monitor ScheduleWakeup SendMessage ListAgents \
+              EnterWorktree ExitWorktree CronCreate CronDelete AgentPool SubagentCreate \
+              SpawnWorker BackgroundAgent; do
+    payload=$(agent_payload_with ".tool_name = \"$tool\"")
+    expect_payload_deny "setting on, tool $tool" "(blocked tool: $tool, delegation-shaped" \
+      "$PRIMARY" "$payload"
+  done
+  expect_deny "setting on, CLI transport carries no tool input" Agent
+  subagents_clear "$PRIMARY"
+  pass "the setting releases only the Agent tool; every other delegation-shaped tool keeps the deny"
+}
+
+test_subagents_allowance_is_claude_delivered_only() {
+  local rc
+  subagents_set "$PRIMARY" $'on\n'
+  expect_payload_deny "Grok hook event marker" "(blocked tool: Agent, delegation-shaped" \
+    "$PRIMARY" "$CLAUDE_AGENT_PAYLOAD" GROK_HOOK_EVENT=PreToolUse
+  expect_payload_deny "Grok agent marker" "(blocked tool: Agent, delegation-shaped" \
+    "$PRIMARY" "$CLAUDE_AGENT_PAYLOAD" GROK_AGENT=1
+  expect_payload_deny "Cursor-delivered payload" "(blocked tool: Agent, delegation-shaped" \
+    "$PRIMARY" "$(agent_payload_with '.cursor_version = "2026.08.11"')"
+  expect_payload_deny "pi-code-delivered payload" "(blocked tool: Agent, delegation-shaped" \
+    "$PRIMARY" "$(agent_payload_with '.transcript_path = "/home/fixture/.pi/sessions/s1.jsonl"')"
+
+  rc=0
+  run_payload_in "$PRIMARY" '' '{"toolName":"Agent"}' || rc=$?
+  [ "$rc" -eq 2 ] || fail "Grok-shaped default-mode stdin must still deny Agent, got exit $rc"
+  jq -e '.decision == "deny"' "$OUT" >/dev/null 2>&1 || fail "Grok deny object missing: $(cat "$OUT")"
+
+  rc=0
+  run_payload_in "$PRIMARY" --agy '{"toolCall":{"name":"Agent"}}' || rc=$?
+  [ "$rc" -eq 0 ] || fail "--agy deny exits 0 with a decision object, got exit $rc"
+  jq -e '.decision == "deny"' "$OUT" >/dev/null 2>&1 || fail "--agy must still deny Agent: $(cat "$OUT")"
+  subagents_clear "$PRIMARY"
+  pass "the allowance applies only to a payload Claude Code itself delivered"
+}
+
+test_crewmate_worktree_is_unchanged_by_the_setting() {
+  # A crewmate runs this script from its own linked task worktree with FM_HOME
+  # pointing at the supervising home. Neither that home's setting nor its
+  # opt-out may change anything there: the guard stays inert.
+  local child="$TMP_ROOT/child-setting" tool setup
+  git -C "$PRIMARY" worktree add -q -b fixture-child-setting "$child"
+  mkdir -p "$child/bin" "$child/state"
+  printf '# fixture\n' > "$child/AGENTS.md"
+  for setup in on opt-out absent; do
+    subagents_clear "$PRIMARY"
+    case "$setup" in
+      on) subagents_set "$PRIMARY" $'on\n' ;;
+      opt-out) subagents_set "$PRIMARY" $'on\n'; : > "$PRIMARY/config/subagents-off" ;;
+    esac
+    for tool in Agent Workflow EnterWorktree; do
+      : > "$OUT"; : > "$ERR"
+      agent_payload_with ".tool_name = \"$tool\" | .tool_input.isolation = \"worktree\"" \
+        | env -u GROK_AGENT -u GROK_HOOK_EVENT FM_ROOT_OVERRIDE="$child" FM_HOME="$PRIMARY" \
+          FM_STATE_OVERRIDE="$PRIMARY/state" "$CHECK" --claude > "$OUT" 2> "$ERR" \
+        || fail "crewmate worktree ($setup, $tool) must stay inert: $(cat "$ERR")"
+      [ ! -s "$OUT" ] && [ ! -s "$ERR" ] || fail "crewmate worktree ($setup, $tool) wrote output"
+    done
+  done
+  subagents_clear "$PRIMARY"
+  pass "a crewmate task worktree keeps every delegation tool whatever the supervising home's setting says"
+}
+
+test_secondmate_home_reads_its_own_setting() {
+  local second="$TMP_ROOT/second-setting"
+  git -C "$PRIMARY" worktree add -q -b fixture-second-setting "$second"
+  mkdir -p "$second/bin" "$second/state"
+  printf '# fixture\n' > "$second/AGENTS.md"
+  printf 'sm-fixture\n' > "$second/.fm-secondmate-home"
+  expect_payload_deny "secondmate without setting" 'config/subagents does not read "on"' \
+    "$second" "$CLAUDE_AGENT_PAYLOAD"
+  subagents_set "$second" $'on\n'
+  expect_payload_allow "secondmate with inherited setting" "$second" --claude "$CLAUDE_AGENT_PAYLOAD"
+  : > "$second/config/subagents-off"
+  expect_payload_deny "secondmate opt-out" 'this home opts out with config/subagents-off' \
+    "$second" "$CLAUDE_AGENT_PAYLOAD"
+  pass "a secondmate home follows its own copy of the setting and its own opt-out"
+}
+
 test_guard_denies_every_currently_known_delegation_tool
 test_guard_denies_hypothetical_future_tools
 test_guard_allows_ordinary_and_observe_only_tools
@@ -289,3 +511,12 @@ test_secondmate_home_is_in_scope
 test_stdin_transports_and_output_shapes
 test_malformed_transport_fails_open
 test_missing_jq_stdin_transport_fails_open
+test_subagents_off_by_default_denies_agent_and_names_the_setting
+test_subagents_on_allows_claude_agent_calls
+test_subagents_setting_is_off_for_every_other_value
+test_home_opt_out_wins_over_the_setting
+test_subagents_on_still_denies_isolation
+test_subagents_on_keeps_every_other_delegation_tool_denied
+test_subagents_allowance_is_claude_delivered_only
+test_crewmate_worktree_is_unchanged_by_the_setting
+test_secondmate_home_reads_its_own_setting

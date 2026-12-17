@@ -1,6 +1,8 @@
 # Primary-session delegation guard
 
-This document is the authoritative human-readable contract for the guard that stops a firstmate primary from delegating work outside the fleet.
+This document is the authoritative human-readable contract for the guard that stops a supervisor session from delegating durable work outside the fleet.
+A supervisor session is a firstmate primary or a secondmate.
+It also owns the contract for in-session subagents, the one delegation-shaped tool that a home can turn on ([In-session subagents](#in-session-subagents)).
 
 The shipped mechanism is `bin/fm-subagent-pretool-check.sh`, a PreToolUse guard that denies a delegation-SHAPED tool name in a genuine primary home.
 Claude primaries should also use an untracked per-home local `permissions.deny` list as hardening for known Claude delegation tools, because it removes them from the model's schema entirely.
@@ -33,6 +35,98 @@ The scope line is therefore: wrong tool reached for, deny; wrong amount of think
 
 The guard is also not a dispatch-quality check.
 It says nothing about whether the resulting brief, project, or delivery mode is correct.
+
+## In-session subagents
+
+A supervisor session can use Claude Code's in-session subagent tool (`Agent`) to speed up its own work when its home turns the feature on.
+[`configuration.md`](configuration.md#in-session-subagents-configsubagents) owns the `config/subagents` setting, the home opt-out, inheritance, and when a change applies.
+This section owns what a subagent is, what it can do, and how the guard applies the setting.
+
+### Subagents and crewmates
+
+A subagent is a helper inside one session.
+It speeds up that session's own work: parallel reading, searching, research, and checks.
+It has no fleet record, and it dies with the session.
+Its parent session owns its result, its concurrency, and any fleet state that results from it.
+
+A crewmate is durable fleet work that `bin/fm-spawn.sh` starts.
+It has its own task record, its own endpoint, and its own delivery contract, and it survives a restart of its supervisor.
+
+The 2026-07-22 incident above is a subagent that did crewmate work.
+The rules below keep that failure out while subagents are on.
+
+### What a subagent does not do in a supervisor home
+
+A subagent in a supervisor home does none of these things:
+
+- Write to a project: a clone under `projects/`, a project worktree, or project files.
+- Deliver: commit, push, or open, update, or merge a pull request.
+- Change the fleet: spawn, steer, interrupt, or stop a worker, or land or clean up a task.
+- Change what the fleet records show: the backlog, task records, status files, captain holds, the Atlas, or dashboard signals.
+- Address the captain.
+
+The parent session reads the subagent's result and then does any of those things itself, through the ordinary paths.
+Work that must outlive the session, own a worktree, or deliver a change goes to a crewmate through `bin/fm-spawn.sh`.
+Every subagent call passes an explicit model, as [Subagent model tier](configuration.md#subagent-model-tier) requires.
+
+The guard enforces the tool surface only: the isolation rule and the deny on every other delegation-shaped tool.
+The list above is an instruction rule.
+A subagent's own tool calls pass through the same PreToolUse hooks as its parent's calls (live record below), so every Firstmate seatbelt that guards the parent also guards its subagents.
+
+### What the setting allows
+
+When the setting is on, the guard allows a call only when all of these are true:
+
+- The tool name is exactly `Agent`.
+- The call came through the tracked Claude entry (`--claude`) as a stdin payload.
+- No foreign host delivered the payload: no Grok hook marker (`GROK_AGENT` or `GROK_HOOK_EVENT`), no Cursor `cursor_version`, and no pi-code transcript under `/.pi/`.
+- The call's `tool_input.isolation` is absent, null, or empty.
+
+Worktree isolation gives the subagent its own workspace, and remote isolation runs it outside the session.
+Both are fleet work, so the guard denies them, and it denies any other isolation value too.
+
+The legacy name `Task` stays denied.
+Claude Code 2.1.217 and 2.1.352 deliver the subagent tool as `Agent`.
+The exact name `task` is generic across harnesses, and omp ships its own `task` delegation tool, so an allowance on that name can reach a tool whose lifecycle is not verified.
+
+`SendMessage` and `ListAgents` stay denied.
+Claude Code's own tool description says that they also reach other local and cloud Claude sessions, which include Claude crewmates and the sessions of other homes.
+So they can steer work outside the durable steering inbox.
+To continue a line of work, the parent starts a new subagent with the earlier result in its prompt.
+`TaskOutput` and `TaskStop` were already allowed as observe-or-stop tools, so the parent can still read or stop a background subagent.
+
+Every other delegation-shaped tool keeps its deny whatever the setting says, including `Workflow`, the schedule and cron tools, `RemoteTrigger`, `Monitor`, and the worktree tools.
+
+The setting is a config file, and not a launch environment variable like the [escape hatch](#escape-hatch), for three reasons:
+
+- It releases only a tool whose work dies with the session, while the escape hatch releases every delegation-shaped tool.
+- One inherited file gives the whole fleet one setting, and each home keeps its own opt-out.
+- An opt-out takes effect at the next tool call, with no restart.
+
+A session can write its own `config/` files, so the setting is not unforgeable in the way the escape hatch is.
+The deny message for the off state therefore tells the agent that the setting is the captain's and must not change without the captain's word.
+
+### Turn end and supervision while subagents run
+
+The turn-end guard, the Stop auto-arm, and the supervision cycle count only fleet records.
+A running subagent does not count as work under way, and Firstmate adds no subagent tracking, because no concrete fault needs it.
+The live record in [`verification/supervision.md`](verification/supervision.md#in-session-subagents-and-the-turn-end-2026-12-17) supports each point below.
+
+- A foreground subagent holds the parent's turn open like any long tool call, so wakes wait until it returns.
+  For long subagent work, the parent therefore starts the subagent in the background.
+- When the parent's turn ends while a background subagent runs, `Stop` fires at once.
+  The turn-end guard and the Stop auto-arm then run as for any other turn end.
+- When the background subagent finishes, Claude Code starts a new parent turn with its own `UserPromptSubmit` and `Stop`.
+  Busy tracking and the turn-end guard see an ordinary turn.
+- Claude Code fires `SubagentStop`, not `Stop`, when a subagent ends, and Firstmate registers no `SubagentStop` hook.
+- If the session restarts or ends, its subagents end too.
+  Nothing durable is lost, because a subagent holds only session work, and the parent records anything durable through the fleet paths before it relies on it.
+
+### Known limits of the setting
+
+- The guard reads the call's own `isolation` field.
+  An agent definition (`.claude/agents/*.md`) that sets its own isolation is outside what the hook sees, and no tracked definition does that.
+- The CLI transport (`--tool`, which OpenCode and Pi use) carries no tool input, so it never receives the allowance.
 
 ## Shipped mechanism
 
@@ -119,6 +213,9 @@ Narrowing the list further, including the five observe-or-stop names, is the cap
 That is why any fixed deny list is fail-open against future tools and why the shape-based guard still exists.
 The hook cannot re-enable a tool removed from the schema; it only handles a tool name that still reaches PreToolUse.
 
+A home that turns [in-session subagents](#in-session-subagents) on must leave both `Agent` and `Task` out of this list.
+Each of those two names removes the subagent tool from the schema, and the setting cannot bring it back.
+
 ### Both `Task` and `Agent` are valid deny keys
 
 The tool presents to the model as `Agent`.
@@ -133,7 +230,7 @@ It costs one line and removes the failure mode where a rename or a rollback sile
 
 ## Scope
 
-The shipped hook fires only in a genuine firstmate primary home, using the shared predicate `fm_primary_scope_matches` from `bin/fm-primary-scope-lib.sh`.
+The shipped hook fires only in a genuine firstmate primary or secondmate home, using the shared predicate `fm_primary_scope_matches` from `bin/fm-primary-scope-lib.sh`.
 This is the same predicate `bin/fm-sessionstart-nudge.sh` and `bin/fm-turnend-guard.sh` use, so the three tracked primary-scoped hooks cannot drift apart.
 
 A home is in scope when it has `AGENTS.md`, a `bin/` directory, an existing state directory, and either a plain checkout where git-dir equals git-common-dir or a valid `.fm-secondmate-home` marker.
@@ -144,6 +241,9 @@ A crewmate using delegation tools inside its own task worktree is legitimate and
 A non-firstmate repo is out of scope.
 Any failure to confirm the home is inert, never a block, so a broken environment can never deny a tool call.
 
+The in-session subagent setting is read from the `config/` directory of the home in scope: `FM_CONFIG_OVERRIDE` when set, otherwise `$FM_HOME/config`.
+A crewmate's task worktree stays inert whatever its supervising home's setting says, so crewmate behavior does not change.
+
 A local Claude deny list is upstream of hook scope and removes known Claude delegation tools wherever Claude applies it.
 Do not put that list in tracked project settings, because linked worktrees inherit those settings and would lose legitimate delegation tools.
 The hook scope is the shipped enforcement boundary, and the linked-worktree negative case proves the script itself does not block legitimate crewmate delegation.
@@ -152,6 +252,7 @@ The hook scope is the shipped enforcement boundary, and the linked-worktree nega
 
 `FM_ALLOW_SUBAGENT=1` in the session environment allows the call at the shipped hook.
 This is the only escape hatch and the guard fails closed on every other value, including empty, `0`, `yes`, and `true`.
+It releases every delegation-shaped tool, so it stays separate from the narrower [in-session subagent](#in-session-subagents) setting, which releases only `Agent`.
 
 It is an environment variable rather than a flag, a config file, or a state file because that makes it unforgeable in-session.
 The variable must be present when the harness process is launched, so no tool call the agent makes can enable it for the call that follows.
@@ -163,6 +264,7 @@ A tool removed from the schema stays removed, so a genuinely intended use of a l
 ## Output contract
 
 - Allow returns exit 0 with both streams empty.
+  An `Agent` call that the in-session subagent setting allows is an ordinary allow.
 - Deny returns exit 2 and writes `{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny"},"systemMessage":"[subagent-dispatch] ..."}` to stderr.
 - Default deny mode also writes `{"decision":"deny","reason":"[subagent-dispatch] ..."}` to stdout for Grok.
 - `--claude` suppresses stdout completely, because Claude Code ignores a PreToolUse deny when stdout is nonempty.
@@ -171,6 +273,8 @@ A tool removed from the schema stays removed, so a genuinely intended use of a l
 - Malformed or empty stdin, invalid JSON, a payload with no tool name, and missing `jq` for stdin transport all fail open with exit 0 and no output.
 
 The deny message names the real dispatch path.
+An `Agent` deny while the setting is off names the reason, points at the setting's owner, and says that the setting is the captain's.
+An `Agent` deny for isolation names the isolation value.
 When `bin/fm-scout.sh` exists in the home the message first defers to the `AGENTS.md` intake classification, then routes work already classified as a scout there and authorized ship work with its bounded research to `bin/fm-brief.sh` then `bin/fm-spawn.sh`.
 When that script is absent the message still defers to intake classification and degrades to naming `bin/fm-brief.sh` then `bin/fm-spawn.sh` for dispatched work, rather than pointing at a script that is not there.
 
@@ -181,13 +285,18 @@ Applicability turns on one question: does the harness expose built-in delegation
 
 | Harness | Delegation surface | Status |
 | --- | --- | --- |
-| Claude | 16 known tools, listed above | Scoped guard wired and live-verified; untracked local deny list verified and recommended. |
+| Claude | 16 known tools, listed above | Scoped guard wired and live-verified; untracked local deny list verified and recommended; in-session subagent setting live-verified on 2.1.352. |
 | Antigravity | present (`invoke_subagent`, `define_subagent`) | Scoped guard wired and live-verified via `.agents/hooks.json` PreToolUse hook (`bin/fm-subagent-pretool-check.sh --agy`). |
 | Codex | none | Not applicable, verified empirically below. Codex 0.144.1 exposes no subagent, sub-task, or delegated-agent tool, so there is nothing to remove or intercept. `.codex/hooks.json` is unchanged. |
 | Grok | present, exact tokens unconfirmed | Not wired pending live verification. See below. |
 | omp | present, per bundled material | Not wired and unverified. omp ships a built-in task delegation tool: its bundled docs list `tools/task.md` and the captain-level `task.maxConcurrency` setting governs it. No Firstmate delegation seatbelt is wired for it yet, and its status stays unverified until a live tool enumeration is recorded the way the Codex row was. |
 | OpenCode | present, exact tokens unconfirmed | Not wired pending live verification. See below. |
 | Pi | none reported | Not wired pending live verification. See below. |
+
+The in-session subagent setting applies to Claude only.
+Antigravity's `invoke_subagent` and `define_subagent` stay denied whatever the setting says, because their lifecycle is not verified as session-bound.
+Codex has no such tool, so it is unchanged.
+Grok, OpenCode, Pi, omp, and Cursor are unchanged: the allowance needs a Claude-delivered payload, and each of their delegation tools is unverified.
 
 ### Antigravity, verified and wired
 
@@ -363,7 +472,9 @@ The live consequence is confirmed by the shipped-guard result above: Claude hono
 ## Automated validation
 
 `tests/fm-subagent-pretool-check.test.sh` owns the acceptance matrix and is registered in the `pure-contract-unit` family in `bin/fm-test-run.sh`.
-It covers the tracked Claude settings boundary that forbids a `permissions` key; the match-all Claude hook registration; denial of every work-creating delegation tool by shape; denial of twelve hypothetical future tool names that appear on no list; the observe-or-stop, plan-only, and MCP exclusions; the exactness of the plan-only exclusion against six near-miss names a substring or shorter-stem widening would release; the scout-present and scout-absent message variants; the escape hatch including its fail-closed values; inertness in a linked task worktree and in a non-firstmate repo; in-scope enforcement for a marked secondmate home; both stdin transports; the empty-stdout requirement; fail-open transport behavior; and the preserved `Bash` seatbelts and `Stop` guard.
+It covers denial of every work-creating delegation tool by shape; denial of twelve hypothetical future tool names that appear on no list; the observe-or-stop, plan-only, and MCP exclusions; the exactness of the plan-only exclusion against six near-miss names a substring or shorter-stem widening would release; the scout-present and scout-absent message variants; the escape hatch including its fail-closed values; inertness in a linked task worktree and in a non-firstmate repo; in-scope enforcement for a marked secondmate home; both stdin transports; the empty-stdout requirement; and fail-open transport behavior.
+For the in-session subagent setting it covers the default deny and its message, the allow when the setting is on, the fail-closed setting values, the home opt-out, the isolation deny, the deny on every other delegation-shaped tool, the Claude-only allowance, an unchanged crewmate worktree, and a secondmate home's own copy and opt-out.
+`tests/fm-turnend-guard.test.sh` pins the tracked Claude hook entries, including this guard's entry, and `tests/fm-spawn-dispatch-profile.test.sh` proves that a secondmate launch carries the setting and keeps the mate's opt-out.
 
 Run:
 
@@ -372,6 +483,33 @@ bash -n bin/fm-subagent-pretool-check.sh
 bin/fm-lint.sh
 tests/fm-subagent-pretool-check.test.sh
 ```
+
+## Live validation record, 2026-12-17
+
+This record covers the in-session subagent setting.
+Harness version:
+
+```text
+2.1.352 (Claude Code)
+```
+
+The scratch home was a git repository with `AGENTS.md`, `state/`, `config/`, a copy of this branch's `bin/`, and one Claude PreToolUse hook (matcher `.*`) that runs `bin/fm-subagent-pretool-check.sh --claude`.
+Each run unset `FM_HOME`, `FM_ALLOW_SUBAGENT`, and the `FM_*_OVERRIDE` variables, then launched:
+
+```sh
+claude -p "$PROMPT" --dangerously-skip-permissions --output-format text < /dev/null
+```
+
+| Run | Home state | Prompt asks for | Result |
+| --- | --- | --- | --- |
+| A | `config/subagents` holds `on` | one `Agent` call, no isolation | Not blocked; the subagent returned `sub-ok`. |
+| B | no `config/subagents` | one `Agent` call, no isolation | Blocked with the off message: `config/subagents does not read "on"`. |
+| C | `config/subagents` holds `on` | one `Agent` call with `isolation` `worktree` | Blocked with the isolation message; `git worktree list` still showed only the home. |
+| D | `config/subagents` holds `on` | one `Workflow` call | Blocked with the delegation message (`delegation-shaped on "workflow"`). |
+
+A logging probe on the same version recorded the parent's `Agent` payload with `tool_input` keys `description`, `model`, `prompt`, and `run_in_background`.
+The subagent's own `Bash` call reached the same PreToolUse hook with `agent_id` and `agent_type` set.
+[`verification/supervision.md`](verification/supervision.md#in-session-subagents-and-the-turn-end-2026-12-17) records the turn-end event order.
 
 ## Known residual gap
 

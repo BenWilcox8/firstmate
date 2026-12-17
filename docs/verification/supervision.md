@@ -592,6 +592,33 @@ The timeout hook trapped `TERM`, backgrounded `sleep 300`, waited, and on `TERM`
 | Control, exit 2 before the timeout | started +2, exited 2 at +12 | `Stop hook feedback` followed by the requested reply |
 | Timeout, exit 2 from the `TERM` handler | started +2, `TERM` and exit 2 at +32 | no `Stop hook feedback` and no reply, still idle at +111 |
 
+### In-session subagents and the turn end, 2026-12-17
+
+This supports the statement in [`subagent-guard.md`](../subagent-guard.md#turn-end-and-supervision-while-subagents-run) that the turn-end guard, the Stop auto-arm, and busy tracking need no subagent accounting.
+It was measured on Claude Code 2.1.352 on Linux, in a scratch git project with no Firstmate hooks loaded.
+The project registered logging hooks for `UserPromptSubmit`, `PreToolUse` (matcher `.*`, logging `.tool_name` and `.agent_id`), `SubagentStop`, and `Stop`.
+
+```sh
+claude -p "Use the Agent tool once with model sonnet and run_in_background set to true. The subagent's task: run the Bash command 'sleep 25; echo bg-done' and report its output. Do not wait for it: right after launching, end your turn by replying with the single word launched. Later, when you are notified that it finished, reply with its output." --dangerously-skip-permissions --output-format text < /dev/null
+```
+
+Hook log, in seconds after the first event:
+
+```text
++0  UserPromptSubmit
++2  PreToolUse Agent agent=main
++2  Stop
++3  PreToolUse Bash agent=ad4ed0772d6834c52
++29 SubagentStop
++29 UserPromptSubmit
++30 Stop
+```
+
+The parent turn ended while the background subagent still ran, so `Stop` fired at once.
+The subagent's own `Bash` call passed through the parent's `PreToolUse` hooks, with its `agent_id` in the payload.
+Its completion fired `SubagentStop`, which Firstmate does not register, and then a new parent turn with its own `UserPromptSubmit` and `Stop`.
+A foreground run of the same probe fired one `SubagentStop` before the single `Stop`.
+
 ## Watcher continuity
 
 The cross-harness evidence combines the 2026-07-17 live pass with Claude's replacement Stop-owned path revalidated on 2026-09-21, all against isolated project and home state.
